@@ -1,4 +1,5 @@
 import { supabase } from '../../../services/supabase/client';
+import { safeFileName } from '../../../utils/text';
 import { validateFileSize } from '../../../utils/validators';
 import { TICKET_CLOSED_STATUSES } from '../constants';
  
@@ -19,6 +20,18 @@ export function slaStatus(ticket) {
 // actually want to know, not an SLA-hours calculation.
 export function isTicketClosed(ticket) {
   return TICKET_CLOSED_STATUSES.includes(ticket.status);
+}
+
+// Latest real activity on a ticket — drives list ordering so reopened / freshly
+// replied / recently closed tickets float to the top instead of sinking by created_at.
+export function ticketActivityTime(ticket) {
+  const times = [ticket.last_activity_at, ticket.last_query_at, ticket.updated_at, ticket.created_at]
+    .filter(Boolean).map((d) => new Date(d).getTime());
+  return Math.max(...times);
+}
+
+export function sortByActivity(tickets) {
+  return [...tickets].sort((a, b) => ticketActivityTime(b) - ticketActivityTime(a));
 }
 
 export function fmtShortDate(iso) {
@@ -64,9 +77,9 @@ export function totalAgeLabel(ticket) {
  
 export async function listTickets({ userId, userName, isAdmin }) {
   if (isAdmin) {
-    const { data, error } = await supabase.from('tickets').select('*').order('created_at', { ascending: false }).limit(1000);
+    const { data, error } = await supabase.from('tickets').select('*').order('last_activity_at', { ascending: false }).limit(1000);
     if (error) throw error;
-    return data;
+    return sortByActivity(data);
   }
   // Non-admins see tickets they raised, are assigned, OR were tagged as a participant on.
   const [{ data: own, error: e1 }, { data: participantRows, error: e2 }] = await Promise.all([
@@ -86,7 +99,7 @@ export async function listTickets({ userId, userName, isAdmin }) {
  
   const merged = [...(own ?? []), ...tagged];
   const deduped = Array.from(new Map(merged.map((t) => [t.id, t])).values());
-  return deduped.sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+  return sortByActivity(deduped);
 }
  
 export async function getTicket(id) {
@@ -102,8 +115,14 @@ export async function createTicket(payload) {
 }
  
 export async function updateTicketStatus(id, status, actorName) {
-  const patch = { status, updated_at: new Date().toISOString() };
-  if (status === 'Closed') { patch.closed_by = actorName; patch.closed_at = new Date().toISOString(); }
+  const now = new Date().toISOString();
+  const patch = { status, updated_at: now, last_activity_at: now };
+  if (TICKET_CLOSED_STATUSES.includes(status)) {
+    patch.closed_by = actorName; patch.closed_at = now;
+  } else {
+    // Reopened — clear the old close stamp so "Took Nd" / "Closed by" don't linger.
+    patch.closed_by = null; patch.closed_at = null;
+  }
   const { data, error } = await supabase.from('tickets').update(patch).eq('id', id).select().single();
   if (error) throw error;
   return data;
@@ -141,13 +160,20 @@ export async function listComments(ticketId) {
   return data;
 }
  
-export async function sendComment({ ticketId, authorId, authorName, body, isFile = false, filePath = null, isVoiceNote = false }) {
+export async function sendComment({ ticketId, authorId, authorName, body, isFile = false, filePath = null, isVoiceNote = false, reopen = false }) {
   const { error } = await supabase.from('ticket_comments').insert({
     ticket_id: ticketId, author_id: authorId, author_name: authorName,
     body, is_file: isFile, file_path: filePath, is_voice_note: isVoiceNote, created_at: new Date().toISOString(),
   });
   if (error) throw error;
-  await supabase.from('tickets').update({ status: 'In Progress', updated_at: new Date().toISOString() }).eq('id', ticketId);
+  // Every message counts as activity (moves the ticket up the list).
+  const now = new Date().toISOString();
+  await supabase.from('tickets').update({ updated_at: now, last_activity_at: now }).eq('id', ticketId);
+  // A comment must not clobber workflow statuses (Quote Sent, Payment Pending, Closed...).
+  // Only a brand-new ticket ('Open') moves to In Progress; a logged follow-up (reopen) always does.
+  let q = supabase.from('tickets').update({ status: 'In Progress' }).eq('id', ticketId);
+  if (!reopen) q = q.eq('status', 'Open');
+  await q;
 }
  
 // Staff clicks this when the client raises a NEW question on an already-open
@@ -161,7 +187,7 @@ export async function logNewQuery({ ticketId, authorId, authorName }) {
   const now = new Date().toISOString();
   const { error } = await supabase
     .from('tickets')
-    .update({ query_count: nextCount, last_query_at: now, updated_at: now })
+    .update({ query_count: nextCount, last_query_at: now, updated_at: now, last_activity_at: now })
     .eq('id', ticketId);
   if (error) throw error;
   // sendComment() also flips status to 'In Progress', which is correct here —
@@ -169,6 +195,7 @@ export async function logNewQuery({ ticketId, authorId, authorName }) {
   await sendComment({
     ticketId, authorId, authorName,
     body: `📩 New query received from client — this is follow-up #${nextCount} on this ticket. Clock reset.`,
+    reopen: true,
   });
   return nextCount;
 }
@@ -176,7 +203,7 @@ export async function logNewQuery({ ticketId, authorId, authorName }) {
 export async function uploadTicketAttachment(ticketId, file) {
   const sizeErr = validateFileSize(file);
   if (sizeErr) throw new Error(sizeErr);
-  const path = `tickets/${ticketId}/${Date.now()}_${file.name}`;
+  const path = `tickets/${ticketId}/${Date.now()}_${safeFileName(file.name)}`;
   // ticket-attachments is a PRIVATE bucket — return the path, not a permanent
   // public URL. Access is via a short-lived signed URL minted on demand.
   const { error: upErr } = await supabase.storage.from('ticket-attachments').upload(path, file);
