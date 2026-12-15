@@ -5,12 +5,14 @@ import * as ticketService from './services/ticketService';
 import { notify } from '../../services/notifications/notificationService';
 import { logAudit } from '../../services/audit/auditService';
 import { getSignedFileUrls } from '../../services/supabase/secureStorage';
+import { filterValidFiles } from '../../utils/validators';
 import { useToast } from '../../components/common/Toast';
 import { useEmployees } from '../../hooks/useEmployees';
 import { TICKET_STATUSES, TICKET_STATUS_COLORS } from './constants';
 import StatusBadge from '../../components/common/StatusBadge';
 import { STATUS_EMOJI } from '../../utils/employeeStatus';
 import Modal from '../../components/common/Modal';
+import AttachmentPreview from './components/AttachmentPreview';
 
 const fmtTimestamp = (iso) => {
   const d = new Date(iso);
@@ -72,18 +74,28 @@ export default function TicketDetailPage() {
     load();
   };
 
-  const sendFile = async (file) => {
+  // Upload any number of files in one go; each becomes its own message, one notification at the end.
+  const sendFiles = async (files) => {
+    const { valid, errors } = filterValidFiles(files);
+    errors.forEach((m) => showToast(m, 'error'));
+    if (!valid.length) return;
     setUploading(true);
+    let done = 0;
     try {
-      const path = await ticketService.uploadTicketAttachment(id, file);
-      await ticketService.sendComment({ ticketId: id, authorId: user.id, authorName: profile.full_name, body: file.name, isFile: true, filePath: path });
-      await notifyTicketMembers(`New attachment on ${ticket.ticket_ref}`, file.name);
+      for (const file of valid) {
+        try {
+          const path = await ticketService.uploadTicketAttachment(id, file);
+          await ticketService.sendComment({ ticketId: id, authorId: user.id, authorName: profile.full_name, body: file.name, isFile: true, filePath: path });
+          done++;
+        } catch (e) {
+          showToast(`${file.name}: upload failed — ${e.message}`, 'error');
+        }
+      }
+      if (done) await notifyTicketMembers(`New attachment${done > 1 ? 's' : ''} on ${ticket.ticket_ref}`, done > 1 ? `${done} files` : valid[0].name);
       load();
-    } catch (e) {
-      showToast('Upload failed: ' + e.message, 'error');
     } finally {
       setUploading(false);
-      fileRef.current.value = '';
+      if (fileRef.current) fileRef.current.value = '';
     }
   };
 
@@ -215,7 +227,9 @@ export default function TicketDetailPage() {
             <i className="ti ti-check" /> Closed by {ticket.closed_by} on {new Date(ticket.closed_at).toLocaleString()}
           </div>
         )}
-        <div className="chat-messages">
+        <div className="chat-messages"
+          onDragOver={(e) => e.preventDefault()}
+          onDrop={(e) => { if (e.dataTransfer.files.length) { e.preventDefault(); sendFiles(Array.from(e.dataTransfer.files)); } }}>
           {comments.length === 0 && <div className="table-empty">No messages yet — say hello to get started</div>}
           {comments.map((c) => (
             <div key={c.id} className={`chat-bubble ${c.author_name === profile.full_name ? 'mine' : ''}`}>
@@ -226,16 +240,14 @@ export default function TicketDetailPage() {
                   <audio controls src={fileUrls.get(c.file_path)} style={{ height: 32, maxWidth: 220 }} />
                 </div>
               ) : c.is_file ? (
-                <a href={fileUrls.get(c.file_path)} target="_blank" rel="noreferrer" style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'inherit' }}>
-                  <i className="ti ti-paperclip" /> {c.body}
-                </a>
+                <AttachmentPreview name={c.body} url={fileUrls.get(c.file_path)} />
               ) : <div>{c.body}</div>}
             </div>
           ))}
           <div ref={bottomRef} />
         </div>
         <div className="chat-input-row">
-          <input ref={fileRef} type="file" style={{ display: 'none' }} onChange={(e) => e.target.files[0] && sendFile(e.target.files[0])} />
+          <input ref={fileRef} type="file" multiple style={{ display: 'none' }} onChange={(e) => e.target.files.length && sendFiles(Array.from(e.target.files))} />
           <button className="btn" onClick={() => fileRef.current.click()} disabled={uploading} title="Attach file">
             <i className={uploading ? 'ti ti-loader spin' : 'ti ti-paperclip'} />
           </button>
@@ -248,17 +260,20 @@ export default function TicketDetailPage() {
           >
             <i className={recording ? 'ti ti-player-stop' : 'ti ti-microphone'} />
           </button>
-          <textarea value={body} onChange={(e) => setBody(e.target.value)} placeholder="Type message... (Ctrl+Enter to send, or paste a screenshot)"
-            onKeyDown={(e) => { if (e.ctrlKey && e.key === 'Enter') send(); }}
+          <textarea value={body} onChange={(e) => setBody(e.target.value)} placeholder="Type message... (Enter to send, Shift+Enter for new line, paste or drop files)"
+            onKeyDown={(e) => {
+              // Enter sends; Shift+Enter inserts a newline; ignore Enter while an IME is composing.
+              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); send(); }
+            }}
             onPaste={(e) => {
-              const imageItem = Array.from(e.clipboardData.items).find((item) => item.type.startsWith('image/'));
-              if (!imageItem) return; // let normal text paste through untouched
+              const files = Array.from(e.clipboardData.items)
+                .filter((item) => item.kind === 'file')
+                .map((item) => item.getAsFile()).filter(Boolean)
+                .map((blob, i) => (blob.name && blob.name !== 'image.png' ? blob
+                  : new File([blob], `pasted-${Date.now()}-${i}.${blob.type.split('/')[1] || 'png'}`, { type: blob.type })));
+              if (!files.length) return; // plain text paste goes through untouched
               e.preventDefault();
-              const blob = imageItem.getAsFile();
-              if (!blob) return;
-              const ext = blob.type.split('/')[1] || 'png';
-              const file = new File([blob], `pasted-screenshot-${Date.now()}.${ext}`, { type: blob.type });
-              sendFile(file);
+              sendFiles(files);
             }} />
           <button className="btn btn-gold" onClick={send} aria-label="Send message"><i className="ti ti-send" /></button>
         </div>
