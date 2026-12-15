@@ -1,4 +1,5 @@
 import { supabase } from '../../../services/supabase/client';
+import { safeFileName } from '../../../utils/text';
 import { validateFileSize } from '../../../utils/validators';
  
 export const CLAIM_STATUSES = ['Filed', 'Under Review', 'Documents Pending', 'Approved', 'Rejected', 'Settled'];
@@ -80,7 +81,7 @@ export async function listClaimDocuments(claimId) {
 export async function uploadClaimDocument({ claimId, docType, file, uploadedBy, uploadedName }) {
   const sizeErr = validateFileSize(file);
   if (sizeErr) throw new Error(sizeErr);
-  const path = `claims/${claimId}/${Date.now()}_${file.name}`;
+  const path = `claims/${claimId}/${Date.now()}_${safeFileName(file.name)}`;
   // claim-documents is a PRIVATE bucket — store only the path, access via a
   // short-lived signed URL minted on demand, never a permanent public link.
   const { error: upErr } = await supabase.storage.from('claim-documents').upload(path, file);
