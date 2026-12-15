@@ -1,59 +1,37 @@
-// Supabase Edge Function — daily reminder for tickets that have gone stale.
-// Deploy: supabase functions deploy ticket-reminders
-// Schedule: Supabase Dashboard → Edge Functions → ticket-reminders → Cron,
-//   e.g. "0 9 * * *" (9am daily). This function does NOT need to be public —
-//   the scheduler calls it with the service role automatically.
-//
-// Logic: any ticket not in a closed-ish status (Resolved / Closed / Claim Settled)
-// whose updated_at is more than REMINDER_AFTER_HOURS old, and hasn't already been
-// reminded in the last REMINDER_COOLDOWN_HOURS, gets one in-app notification sent
-// to its assignee (and raiser, if different). Then last_reminded_at is stamped so
-// it won't nag again until the cooldown passes.
-
+// Supabase Edge Function — emails a user when they get an in-app notification.
+// Called by notify() in src/services/notifications/notificationService.js with { userId, title, body }.
+// Secrets: RESEND_API_KEY, EMAIL_FROM (see README.md). Requires a logged-in caller (verify_jwt on).
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
-const REMINDER_AFTER_HOURS = 24;
-const REMINDER_COOLDOWN_HOURS = 24;
-const CLOSED_STATUSES = ['Resolved', 'Closed', 'Claim Settled'];
+const esc = (s: string) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
+const json = (obj: unknown, status = 200) =>
+  new Response(JSON.stringify(obj), { status, headers: { 'Content-Type': 'application/json' } });
 
-Deno.serve(async () => {
+Deno.serve(async (req) => {
   try {
-    const supabaseAdmin = createClient(
-      Deno.env.get('SUPABASE_URL'),
-      Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')
-    );
+    const { userId, title, body } = await req.json();
+    if (!userId || !title) return json({ error: 'userId and title required' }, 400);
 
-    const staleBefore = new Date(Date.now() - REMINDER_AFTER_HOURS * 3600 * 1000).toISOString();
-    const cooldownBefore = new Date(Date.now() - REMINDER_COOLDOWN_HOURS * 3600 * 1000).toISOString();
+    const admin = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!);
+    const { data: profile } = await admin.from('profiles').select('email, full_name, status').eq('id', userId).single();
+    if (!profile?.email || profile.status === 'Inactive') return json({ ok: true, skipped: true });
 
-    const { data: tickets, error } = await supabaseAdmin
-      .from('tickets')
-      .select('id, ticket_ref, subject, status, assigned_to, raised_by, updated_at, last_reminded_at')
-      .not('status', 'in', `(${CLOSED_STATUSES.map((s) => `"${s}"`).join(',')})`)
-      .lt('updated_at', staleBefore)
-      .or(`last_reminded_at.is.null,last_reminded_at.lt.${cooldownBefore}`);
+    const key = Deno.env.get('RESEND_API_KEY');
+    if (!key) return json({ ok: true, skipped: 'RESEND_API_KEY not set' });
 
-    if (error) throw error;
-
-    let reminded = 0;
-    for (const ticket of tickets ?? []) {
-      const targets = [...new Set([ticket.assigned_to, ticket.raised_by].filter(Boolean))];
-      for (const userId of targets) {
-        await supabaseAdmin.from('notifications').insert({
-          user_id: userId,
-          title: `Reminder: ${ticket.ticket_ref} still ${ticket.status}`,
-          body: ticket.subject,
-          type: 'warning',
-          link_type: 'ticket',
-          link_id: ticket.id,
-        });
-      }
-      await supabaseAdmin.from('tickets').update({ last_reminded_at: new Date().toISOString() }).eq('id', ticket.id);
-      reminded++;
-    }
-
-    return new Response(JSON.stringify({ ok: true, reminded }), { headers: { 'Content-Type': 'application/json' } });
+    const res = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        from: Deno.env.get('EMAIL_FROM') ?? 'MyAdvisor CRM <onboarding@resend.dev>',
+        to: [profile.email],
+        subject: String(title).slice(0, 200),
+        html: `<p>Hi ${esc(profile.full_name)},</p><p><b>${esc(title)}</b></p><p>${esc(body ?? '')}</p><p>Open the CRM to view details.</p>`,
+      }),
+    });
+    if (!res.ok) return json({ error: await res.text() }, 502);
+    return json({ ok: true });
   } catch (e) {
-    return new Response(JSON.stringify({ error: e.message }), { status: 500 });
+    return json({ error: (e as Error).message }, 500);
   }
 });
