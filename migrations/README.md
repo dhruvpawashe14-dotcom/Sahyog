@@ -21,3 +21,9 @@ Supabase Auth. You need to create one Supabase Auth user per team member:
 
 This is a one-time manual step — after that, self-service password reset via Supabase Auth
 works normally.
+
+## 019 — Security audit fixes (run after 018)
+Closes self-promotion to admin, signup-as-admin, ticket-privacy bypasses (participants, comments,
+attachments), adds missing DELETE/INSERT policies and the `is_voice_note` / `last_reminded_at` columns.
+After running, re-run `node scripts/rls-smoke-test.mjs`.
+Edge functions: `ticket-reminders` (daily cron) and `send-notification-email` (Resend) are now separate.
