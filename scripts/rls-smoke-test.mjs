@@ -85,6 +85,22 @@ async function main() {
     await clientA.from('clients').delete().eq('id', client.id); // cleanup
   }
 
+  // --- Test 3 (migration 019): privilege escalation + ticket privacy bypass ---
+  const { error: roleErr } = await clientB.from('profiles').update({ role: 'admin' }).eq('id', sessionB.user.id);
+  const { data: roleNow } = await clientB.from('profiles').select('role').eq('id', sessionB.user.id).single();
+  check('User B cannot promote themselves to admin', !!roleErr || roleNow?.role !== 'admin');
+
+  const { data: t2 } = await clientA.from('tickets').insert({
+    subject: '[RLS TEST] private 2', priority: 'Low',
+    raised_by: sessionA.user.id, raised_name: 'Test A', assigned_to: sessionA.user.id, assigned_name: 'Test A',
+  }).select().single();
+  if (t2) {
+    const { error: tagErr } = await clientB.from('ticket_participants').insert({ ticket_id: t2.id, user_id: sessionB.user.id });
+    check('User B cannot tag themselves onto A\'s ticket', !!tagErr);
+    const { error: cErr } = await clientB.from('ticket_comments').insert({ ticket_id: t2.id, author_id: sessionB.user.id, body: 'x' });
+    check('User B cannot comment on A\'s ticket', !!cErr);
+  }
+
   console.log(`\n${failures === 0 ? '✓ All checks passed' : `✗ ${failures} check(s) failed`}`);
   process.exit(failures === 0 ? 0 : 1);
 }
