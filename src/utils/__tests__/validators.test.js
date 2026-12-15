@@ -58,3 +58,13 @@ describe('validateFileSize', () => {
     expect(validateFileSize(smallFile)).toBeNull();
   });
 });
+
+import { safeFileName } from '../text';
+describe('safeFileName', () => {
+  it('replaces unsafe characters', () => {
+    expect(safeFileName('PAN [copy] #1.pdf')).toBe('PAN_copy_1.pdf');
+  });
+  it('falls back for empty names', () => {
+    expect(safeFileName('')).toBe('file');
+  });
+});
