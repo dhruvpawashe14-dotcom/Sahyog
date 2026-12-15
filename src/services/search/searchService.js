@@ -3,7 +3,9 @@ import { supabase } from '../supabase/client';
 // Global search foundation — Phase 1 scope: clients + tickets by name/mobile/PAN/subject.
 // Phase 3 will expand this (fuzzy matching, claims, leads, full-text indexes).
 export async function globalSearch(query) {
-  const q = query.trim();
+  // Strip characters that are syntax in PostgREST .or() filters / LIKE wildcards,
+  // otherwise a search like "a,id.gt.0" injects extra filter clauses.
+  const q = query.replace(/[,()%*_\\"']/g, ' ').trim();
   if (!q) return { clients: [], tickets: [] };
 
   const [clientsRes, ticketsRes] = await Promise.all([
